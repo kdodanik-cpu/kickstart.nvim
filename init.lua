@@ -122,7 +122,12 @@ do
   --  Schedule the setting after `UiEnter` because it can increase startup-time.
   --  Remove this option if you want your OS clipboard to remain independent.
   --  See `:help 'clipboard'`
-  vim.schedule(function() vim.o.clipboard = 'unnamedplus' end)
+  -- vim.schedule(function() vim.o.clipboard = 'unnamedplus' end)
+
+  -- Use xclip (via Xwayland) for the + and * registers instead of wl-clipboard. On GNOME,
+  -- wl-copy/wl-paste open a brief invisible window that Pop Shell tiles, so the screen flickers
+  -- on every clipboard access (including which-key's register preview when pressing ").
+  vim.g.clipboard = 'xclip'
 
   -- Enable break indent
   vim.o.breakindent = true
@@ -157,6 +162,73 @@ do
   --   and `:help lua-guide-options`
   vim.o.list = true
   vim.opt.listchars = { tab = '» ', trail = '·', nbsp = '␣' }
+  -- Global defaults only (vim.go), inherited by new buffers. vim.opt/vim.o would also overwrite the
+  -- current buffer's value, so every :source $MYVIMRC reset the open file to 4 spaces.
+  vim.go.expandtab = true
+  vim.go.tabstop = 4
+  vim.go.shiftwidth = 4
+  vim.go.softtabstop = 4
+
+  -- Per-language indentation (spaces), matching what each language's formatter/linter expects:
+  -- R: lintr's indentation_linter and styler's tidyverse style use 2; Lua: stylua (.stylua.toml) uses 2;
+  -- Python: PEP 8 / black / pyright use 4. Languages not listed keep the 4-space default above.
+  -- guess-indent still takes precedence when an existing file is already indented consistently.
+  -- stylua: ignore
+  local indent_by_filetype = {
+    r = 2, rmd = 2, quarto = 2, -- R, R Markdown, Quarto
+    lua = 2,
+    python = 4,
+    c = 2, cpp = 2, cmake = 2, -- clang-format (LLVM style) default
+    sh = 2, bash = 2, zsh = 2,
+    yaml = 2, json = 2, jsonc = 2, toml = 2,
+    html = 2, css = 2, javascript = 2, typescript = 2,
+    markdown = 2,
+  }
+  vim.api.nvim_create_autocmd('FileType', {
+    desc = 'Set indentation per language',
+    group = vim.api.nvim_create_augroup('indent-by-filetype', { clear = true }),
+    pattern = vim.tbl_keys(indent_by_filetype),
+    callback = function(ev)
+      local width = indent_by_filetype[ev.match]
+      vim.bo[ev.buf].expandtab = true
+      vim.bo[ev.buf].shiftwidth = width
+      vim.bo[ev.buf].tabstop = width
+      vim.bo[ev.buf].softtabstop = width
+      -- FileType fires after guess-indent's own BufReadPost hook, so re-run it here to let an
+      -- existing file's indentation win over the language default (no-op on empty buffers)
+      pcall(function() require('guess-indent').set_from_buffer(ev.buf, true, true) end)
+    end,
+  })
+
+  -- Add case-specific file extension aliases or overrides here. Keys omit the dot;
+  -- values are Neovim filetypes. For example, `.MD` files should use Markdown rules.
+  vim.filetype.add {
+    extension = {
+      MD = 'markdown',
+    },
+  }
+
+  -- Filetype detection only runs when a file is read or created under its name. A buffer that gets
+  -- its name later (e.g. :enew + :saveas, some file-manager actions) is left with no filetype, so none
+  -- of the language rules above apply. Detect again when entering or saving such a buffer; this also
+  -- catches new extensionless scripts once a shebang (#!/bin/bash, #!/usr/bin/env python3) is saved.
+  vim.api.nvim_create_autocmd({ 'BufEnter', 'BufWritePost' }, {
+    desc = 'Detect filetype of named buffers that have none',
+    group = vim.api.nvim_create_augroup('redetect-filetype', { clear = true }),
+    callback = function(ev)
+      local bo = vim.bo[ev.buf]
+      if bo.filetype == '' and bo.buftype == '' and vim.api.nvim_buf_get_name(ev.buf) ~= '' then
+        vim.api.nvim_buf_call(ev.buf, function() vim.cmd 'filetype detect' end)
+      end
+    end,
+  })
+
+  -- Suggestive character limit for new lines
+  vim.opt.textwidth = 90
+  vim.opt.colorcolumn = '90'
+
+  -- Don't soft-wrap long lines on screen; they extend past the window edge (scroll sideways with zl / zh)
+  vim.o.wrap = false
 
   -- Preview substitutions live, as you type!
   vim.o.inccommand = 'split'
@@ -234,6 +306,73 @@ do
   vim.keymap.set('n', '<C-j>', '<C-w><C-j>', { desc = 'Move focus to the lower window' })
   vim.keymap.set('n', '<C-k>', '<C-w><C-k>', { desc = 'Move focus to the upper window' })
 
+  -- Alt+<hjkl> does the same from any mode, including terminal mode (REPLs, :terminal), where
+  -- <C-l> etc. must reach the program (e.g. <C-l> clears the console)
+  for key, dir in pairs { h = 'left', j = 'lower', k = 'upper', l = 'right' } do
+    vim.keymap.set({ 'n', 'i', 't' }, '<M-' .. key .. '>', '<C-\\><C-n><C-w>' .. key, {
+      desc = 'Move focus to the ' .. dir .. ' window',
+    })
+  end
+
+  -- Resize the current window with Ctrl+<arrows> (normal mode only: in insert and terminal mode they keep
+  -- jumping by word)
+  vim.keymap.set('n', '<C-Up>', '<cmd>resize +2<CR>', { desc = 'Increase window height' })
+  vim.keymap.set('n', '<C-Down>', '<cmd>resize -2<CR>', { desc = 'Decrease window height' })
+  vim.keymap.set('n', '<C-Left>', '<cmd>vertical resize -2<CR>', { desc = 'Decrease window width' })
+  vim.keymap.set('n', '<C-Right>', '<cmd>vertical resize +2<CR>', { desc = 'Increase window width' })
+
+  -- Start typing right away when entering a terminal window (REPL), instead of landing in normal mode
+  vim.api.nvim_create_autocmd({ 'TermOpen', 'BufWinEnter', 'WinEnter' }, {
+    desc = 'Enter terminal mode when focusing a terminal',
+    group = vim.api.nvim_create_augroup('terminal-auto-insert', { clear = true }),
+    pattern = 'term://*',
+    callback = function() vim.cmd 'startinsert' end,
+  })
+
+  -- Give terminal windows a darker background (TermNormal, defined with the colorscheme) so it's clear
+  -- where the code ends and the terminal begins
+  vim.api.nvim_create_autocmd({ 'TermOpen', 'BufWinEnter' }, {
+    desc = 'Darker background for terminal windows',
+    group = vim.api.nvim_create_augroup('terminal-background', { clear = true }),
+    pattern = 'term://*',
+    callback = function()
+      vim.wo.winhighlight = 'Normal:TermNormal,NormalNC:TermNormal,SignColumn:TermNormal,EndOfBuffer:TermNormal'
+    end,
+  })
+
+  -- Desktop notification when a command finishes in a terminal buffer you aren't looking at (Neovim
+  -- unfocused, or the terminal not shown in the current tab). Relies on the shell-integration escape codes
+  -- that Fedora's /etc/profile.d/vte.sh makes the shell emit: OSC 133;B/C mark the command line and the
+  -- start of the command, OSC 133;D;<exit> its end. Ptyxis would act on these itself, but Neovim's
+  -- terminal swallows them.
+  local nvim_focused = true
+  vim.api.nvim_create_autocmd({ 'FocusGained', 'FocusLost' }, {
+    desc = 'Track whether Neovim has focus',
+    group = vim.api.nvim_create_augroup('terminal-notify-focus', { clear = true }),
+    callback = function(ev) nvim_focused = ev.event == 'FocusGained' end,
+  })
+  vim.api.nvim_create_autocmd('TermRequest', {
+    desc = 'Notify when a terminal command finishes out of sight',
+    group = vim.api.nvim_create_augroup('terminal-notify', { clear = true }),
+    callback = function(ev)
+      local seq, buf = ev.data.sequence, ev.buf
+      if seq == '\27]133;B' then
+        vim.b[buf].term_cmd_pos = ev.data.cursor
+      elseif seq == '\27]133;C' then
+        vim.b[buf].term_cmd_running = true
+      elseif seq:match '^\27%]133;D' and vim.b[buf].term_cmd_running then
+        vim.b[buf].term_cmd_running = nil
+        local exit, pos = seq:match '^\27%]133;D;(%d+)' or '0', vim.b[buf].term_cmd_pos
+        local line = pos and vim.api.nvim_buf_get_lines(buf, pos[1] - 1, pos[1], false)[1]
+        local cmd = line and vim.trim(line:sub(pos[2] + 1)) or ''
+        local visible = vim.tbl_contains(vim.tbl_map(vim.api.nvim_win_get_buf, vim.api.nvim_tabpage_list_wins(0)), buf)
+        if (nvim_focused and visible) or vim.fn.executable 'notify-send' == 0 then return end
+        local title = exit == '0' and 'Command finished' or ('Command failed (exit ' .. exit .. ')')
+        vim.system { 'notify-send', '-a', 'Neovim', '-i', 'nvim', title, cmd ~= '' and cmd or vim.b[buf].term_title or '' }
+      end
+    end,
+  })
+
   -- NOTE: Some terminals have colliding keymaps or are not able to send distinct keycodes
   -- vim.keymap.set("n", "<C-S-h>", "<C-w>H", { desc = "Move window to the left" })
   -- vim.keymap.set("n", "<C-S-l>", "<C-w>L", { desc = "Move window to the right" })
@@ -251,6 +390,7 @@ do
     group = vim.api.nvim_create_augroup('kickstart-highlight-yank', { clear = true }),
     callback = function() vim.hl.on_yank() end,
   })
+
 end
 
 -- ============================================================
@@ -306,7 +446,9 @@ do
       end
 
       if name == 'LuaSnip' then
-        if vim.fn.has 'win32' ~= 1 and vim.fn.executable 'make' == 1 then run_build(name, { 'make', 'install_jsregexp' }, ev.data.path) end
+        if vim.fn.has 'win32' ~= 1 and vim.fn.executable 'make' == 1 then
+          run_build(name, { 'make', 'install_jsregexp' }, ev.data.path)
+        end
         return
       end
 
@@ -325,6 +467,9 @@ end
 ---@return string
 local function gh(repo) return 'https://github.com/' .. repo end
 
+-- R project helpers shared by the R language server and interactive REPL.
+local rproject = require 'custom.rproject'
+
 -- ============================================================
 -- SECTION 4: UI / CORE UX PLUGINS
 -- guess-indent, gitsigns, which-key, colorscheme, todo-comments, mini modules
@@ -340,7 +485,6 @@ do
   --
   -- For example, lets say we want to install `guess-indent.nvim` - a plugin for
   -- automatically detecting and setting the indentation.
-  --
   -- We first install it from https://github.com/NMAC427/guess-indent.nvim
   -- and then call its `setup()` function to start it with default settings.
   vim.pack.add { gh 'NMAC427/guess-indent.nvim' }
@@ -380,25 +524,75 @@ do
       end, { desc = 'Jump to previous git [c]hange', buf = bufnr })
 
       -- Visual mode actions
-      vim.keymap.set('v', '<leader>hs', function() gitsigns.stage_hunk { vim.fn.line '.', vim.fn.line 'v' } end, { desc = 'git [s]tage hunk', buf = bufnr })
-      vim.keymap.set('v', '<leader>hr', function() gitsigns.reset_hunk { vim.fn.line '.', vim.fn.line 'v' } end, { desc = 'git [r]eset hunk', buf = bufnr })
+      vim.keymap.set(
+        'v',
+        '<leader>hs',
+        function() gitsigns.stage_hunk { vim.fn.line '.', vim.fn.line 'v' } end,
+        { desc = 'git [s]tage hunk', buf = bufnr }
+      )
+      vim.keymap.set(
+        'v',
+        '<leader>hr',
+        function() gitsigns.reset_hunk { vim.fn.line '.', vim.fn.line 'v' } end,
+        { desc = 'git [r]eset hunk', buf = bufnr }
+      )
       -- Normal mode actions
       vim.keymap.set('n', '<leader>hs', gitsigns.stage_hunk, { desc = 'git [s]tage hunk', buf = bufnr })
       vim.keymap.set('n', '<leader>hr', gitsigns.reset_hunk, { desc = 'git [r]eset hunk', buf = bufnr })
       vim.keymap.set('n', '<leader>hS', gitsigns.stage_buffer, { desc = 'git [S]tage buffer', buf = bufnr })
       vim.keymap.set('n', '<leader>hR', gitsigns.reset_buffer, { desc = 'git [R]eset buffer', buf = bufnr })
       vim.keymap.set('n', '<leader>hp', gitsigns.preview_hunk, { desc = 'git [p]review hunk', buf = bufnr })
-      vim.keymap.set('n', '<leader>hi', gitsigns.preview_hunk_inline, { desc = 'git preview hunk [i]nline', buf = bufnr })
-      vim.keymap.set('n', '<leader>hb', function() gitsigns.blame_line { full = true } end, { desc = 'git [b]lame line', buf = bufnr })
+      vim.keymap.set(
+        'n',
+        '<leader>hi',
+        gitsigns.preview_hunk_inline,
+        { desc = 'git preview hunk [i]nline', buf = bufnr }
+      )
+      vim.keymap.set(
+        'n',
+        '<leader>hb',
+        function() gitsigns.blame_line { full = true } end,
+        { desc = 'git [b]lame line', buf = bufnr }
+      )
       vim.keymap.set('n', '<leader>hd', gitsigns.diffthis, { desc = 'git [d]iff against index', buf = bufnr })
-      vim.keymap.set('n', '<leader>hD', function() gitsigns.diffthis '~' end, { desc = 'git [D]iff against last commit', buf = bufnr })
-      vim.keymap.set('n', '<leader>hQ', function() gitsigns.setqflist 'all' end, { desc = 'git hunk [Q]uickfix list (all files in repo)', buf = bufnr })
-      vim.keymap.set('n', '<leader>hq', gitsigns.setqflist, { desc = 'git hunk [q]uickfix list (all changes in this file)', buf = bufnr })
+      vim.keymap.set(
+        'n',
+        '<leader>hD',
+        function() gitsigns.diffthis '~' end,
+        { desc = 'git [D]iff against last commit', buf = bufnr }
+      )
+      vim.keymap.set(
+        'n',
+        '<leader>hQ',
+        function() gitsigns.setqflist 'all' end,
+        { desc = 'git hunk [Q]uickfix list (all files in repo)', buf = bufnr }
+      )
+      vim.keymap.set(
+        'n',
+        '<leader>hq',
+        gitsigns.setqflist,
+        { desc = 'git hunk [q]uickfix list (all changes in this file)', buf = bufnr }
+      )
       -- Toggles
-      vim.keymap.set('n', '<leader>tb', gitsigns.toggle_current_line_blame, { desc = '[T]oggle git show [b]lame line', buf = bufnr })
-      vim.keymap.set('n', '<leader>tw', gitsigns.toggle_word_diff, { desc = '[T]oggle git intra-line [w]ord diff', buf = bufnr })
+      vim.keymap.set(
+        'n',
+        '<leader>tb',
+        gitsigns.toggle_current_line_blame,
+        { desc = '[T]oggle git show [b]lame line', buf = bufnr }
+      )
+      vim.keymap.set(
+        'n',
+        '<leader>tw',
+        gitsigns.toggle_word_diff,
+        { desc = '[T]oggle git intra-line [w]ord diff', buf = bufnr }
+      )
       -- Text object
-      vim.keymap.set({ 'o', 'x' }, 'ih', gitsigns.select_hunk, { desc = 'text object [i]nside [h]unk', buf = bufnr })
+      vim.keymap.set(
+        { 'o', 'x' },
+        'ih',
+        gitsigns.select_hunk,
+        { desc = 'text object [i]nside [h]unk', buf = bufnr }
+      )
     end,
   }
 
@@ -412,6 +606,9 @@ do
     spec = {
       { '<leader>s', group = '[S]earch', mode = { 'n', 'v' } },
       { '<leader>t', group = '[T]oggle' },
+      { '<leader>r', group = '[R]EPL' },
+      { '<leader>rs', desc = '[S]tart/show REPL below' },
+      { '<leader>rS', desc = '[S]tart/show REPL on the right' },
       { '<leader>h', group = 'Git [H]unk', mode = { 'n', 'v' } }, -- Enable gitsigns recommended keymaps first
       { 'gr', group = 'LSP Actions', mode = { 'n' } },
     },
@@ -435,11 +632,18 @@ do
   -- Like many other themes, this one has different styles, and you could load
   -- any other, such as 'tokyonight-storm', 'tokyonight-moon', or 'tokyonight-day'.
   vim.cmd.colorscheme 'tokyonight-night'
-
+  -- Override the Comment group globally
+  vim.api.nvim_set_hl(0, 'Comment', { fg = '#ff6b6b', italic = true })
+  -- 2. NEW: High-contrast Visual Selection override (Electric Purple/White)
+  vim.api.nvim_set_hl(0, 'Visual', { bg = '#3e4a5b', fg = '#ffffff', bold = true })
+  -- Darker background for terminal windows (REPLs, :terminal), applied in the TermOpen autocmd below
+  vim.api.nvim_set_hl(0, 'TermNormal', { bg = '#111118' })
+  -- Lighter "bright black" in terminals: R packages (tibble, cli, ...) print dimmed text in this color, and
+  -- tokyonight's #414868 is nearly invisible on the dark terminal background
+  vim.g.terminal_color_8 = '#737aa2'
   -- Highlight todo, notes, etc in comments
   vim.pack.add { gh 'folke/todo-comments.nvim' }
   require('todo-comments').setup { signs = false }
-
   -- [[ mini.nvim ]]
   --  A collection of various small independent plugins/modules
   vim.pack.add { gh 'nvim-mini/mini.nvim' }
@@ -458,7 +662,8 @@ do
   --  - yiiq - [Y]ank [I]nside [I]+1 [Q]uote
   --  - ci'  - [C]hange [I]nside [']quote
   require('mini.ai').setup {
-    -- NOTE: Avoid conflicts with the built-in incremental selection mappings on Neovim>=0.12 (see `:help treesitter-incremental-selection`)
+    -- NOTE: Avoid conflicts with the built-in incremental selection mappings on Neovim>=0.12
+    -- (see `:help treesitter-incremental-selection`)
     mappings = {
       around_next = 'aa',
       inside_next = 'ii',
@@ -525,7 +730,9 @@ do
     gh 'nvim-telescope/telescope.nvim',
     gh 'nvim-telescope/telescope-ui-select.nvim',
   }
-  if vim.fn.executable 'make' == 1 then table.insert(telescope_plugins, gh 'nvim-telescope/telescope-fzf-native.nvim') end
+  if vim.fn.executable 'make' == 1 then
+    table.insert(telescope_plugins, gh 'nvim-telescope/telescope-fzf-native.nvim')
+  end
 
   -- NOTE: You can install multiple plugins at once
   vim.pack.add(telescope_plugins)
@@ -554,7 +761,36 @@ do
   local builtin = require 'telescope.builtin'
   vim.keymap.set('n', '<leader>sh', builtin.help_tags, { desc = '[S]earch [H]elp' })
   vim.keymap.set('n', '<leader>sk', builtin.keymaps, { desc = '[S]earch [K]eymaps' })
-  vim.keymap.set('n', '<leader>sf', builtin.find_files, { desc = '[S]earch [F]iles' })
+  -- Find files. Inside the picker, <M-h> (Alt+h) toggles showing hidden (dotfiles) and gitignored files
+  -- (e.g. a gitignored scripts/tmp/) and reopens the search with the text typed so far.
+  -- .git/ and bulky generated folders stay excluded even then.
+  local function find_files(opts)
+    opts = opts or {}
+    local cmd = { 'fd', '--type', 'f', '--color', 'never' }
+    if opts.hidden then
+      vim.list_extend(cmd, { '--hidden', '--no-ignore-vcs' })
+      for _, dir in ipairs { '.git', 'renv/library', 'renv/staging', '.venv', '__pycache__', 'node_modules' } do
+        vim.list_extend(cmd, { '--exclude', dir })
+      end
+    end
+    builtin.find_files {
+      find_command = vim.fn.executable 'fd' == 1 and cmd or nil,
+      hidden = opts.hidden,
+      no_ignore = opts.hidden,
+      default_text = opts.default_text,
+      prompt_title = opts.hidden and 'Find Files (+hidden, +ignored)' or 'Find Files',
+      attach_mappings = function(prompt_bufnr, map)
+        map({ 'i', 'n' }, '<M-h>', function()
+          local text = require('telescope.actions.state').get_current_line()
+          require('telescope.actions').close(prompt_bufnr)
+          find_files { hidden = not opts.hidden, default_text = text }
+        end, { desc = 'Toggle hidden files' })
+        return true
+      end,
+    }
+  end
+  vim.keymap.set('n', '<leader>sf', find_files, { desc = '[S]earch [F]iles' })
+  vim.keymap.set('n', '<C-p>', find_files, { desc = 'Search Files (same as <leader>sf)' })
   vim.keymap.set('n', '<leader>ss', builtin.builtin, { desc = '[S]earch [S]elect Telescope' })
   vim.keymap.set({ 'n', 'v' }, '<leader>sw', builtin.grep_string, { desc = '[S]earch current [W]ord' })
   vim.keymap.set('n', '<leader>sg', builtin.live_grep, { desc = '[S]earch by [G]rep' })
@@ -589,7 +825,12 @@ do
 
       -- Fuzzy find all the symbols in your current workspace.
       -- Similar to document symbols, except searches over your entire project.
-      vim.keymap.set('n', 'gW', builtin.lsp_dynamic_workspace_symbols, { buffer = buf, desc = 'Open Workspace Symbols' })
+      vim.keymap.set(
+        'n',
+        'gW',
+        builtin.lsp_dynamic_workspace_symbols,
+        { buffer = buf, desc = 'Open Workspace Symbols' }
+      )
 
       -- Jump to the type of the word under your cursor.
       -- Useful when you're not sure what type a variable is and you want to see
@@ -622,7 +863,12 @@ do
   )
 
   -- Shortcut for searching your Neovim configuration files
-  vim.keymap.set('n', '<leader>sn', function() builtin.find_files { cwd = vim.fn.stdpath 'config', follow = true } end, { desc = '[S]earch [N]eovim files' })
+  vim.keymap.set(
+    'n',
+    '<leader>sn',
+    function() builtin.find_files { cwd = vim.fn.stdpath 'config', follow = true } end,
+    { desc = '[S]earch [N]eovim files' }
+  )
 end
 
 -- ============================================================
@@ -723,7 +969,11 @@ do
       --
       -- This may be unwanted, since they displace some of your code
       if client and client:supports_method('textDocument/inlayHint', event.buf) then
-        map('<leader>th', function() vim.lsp.inlay_hint.enable(not vim.lsp.inlay_hint.is_enabled { bufnr = event.buf }) end, '[T]oggle Inlay [H]ints')
+        map(
+          '<leader>th',
+          function() vim.lsp.inlay_hint.enable(not vim.lsp.inlay_hint.is_enabled { bufnr = event.buf }) end,
+          '[T]oggle Inlay [H]ints'
+        )
       end
     end,
   })
@@ -733,9 +983,30 @@ do
   --  See `:help lsp-config` for information about keys and how to configure
   ---@type table<string, vim.lsp.Config>
   local servers = {
-    -- clangd = {},
+    clangd = {}, -- C / C++
+    neocmake = {}, -- CMakeLists.txt / *.cmake (`cmake` server is broken with pygls 2.x)
+    bashls = {}, -- Bash / sh
     -- gopls = {},
-    -- pyright = {},
+    pyright = {}, -- Python
+    -- R / R Markdown / Quarto. One server per project, run with the project's R (`.Rbinary`, else `R` on
+    -- $PATH) and with the project's renv library first on the library path, so lintr and completion see
+    -- the packages the project actually uses. renv's autoloader is skipped because it would hide the
+    -- `languageserver` package installed in R's own library (the server would exit with code 1).
+    r_language_server = {
+      root_dir = function(bufnr, on_dir) on_dir(rproject.root(bufnr) or vim.uv.os_homedir()) end,
+      cmd = function(dispatchers, config)
+        local root = config.root_dir
+        local r_binary = (root and rproject.binary(root)) or 'R'
+        local env = { RENV_CONFIG_AUTOLOADER_ENABLED = 'false' }
+        local renv_library = root and rproject.renv_library(root, r_binary)
+        if renv_library then env.R_LIBS = renv_library end
+        return vim.lsp.rpc.start(
+          { r_binary, '--no-echo', '-e', 'languageserver::run()' },
+          dispatchers,
+          { cwd = root, env = env }
+        )
+      end,
+    },
     -- tsc = {},
     --
     -- Some languages (like rust) have entire language plugins that can be useful:
@@ -749,11 +1020,17 @@ do
     -- Special Lua Config, as recommended by neovim help docs
     lua_ls = {
       on_init = function(client)
-        client.server_capabilities.documentFormattingProvider = false -- Disable formatting (formatting is done by stylua)
+        -- Disable formatting (formatting is done by stylua)
+        client.server_capabilities.documentFormattingProvider = false
 
         if client.workspace_folders then
           local path = client.workspace_folders[1].name
-          if path ~= vim.fn.stdpath 'config' and (vim.uv.fs_stat(path .. '/.luarc.json') or vim.uv.fs_stat(path .. '/.luarc.jsonc')) then return end
+          if
+            path ~= vim.fn.stdpath 'config'
+            and (vim.uv.fs_stat(path .. '/.luarc.json') or vim.uv.fs_stat(path .. '/.luarc.jsonc'))
+          then
+            return
+          end
         end
 
         local current_settings = client.config.settings --[[@as lspconfig.settings.lua_ls]]
@@ -789,9 +1066,12 @@ do
   -- Automatically install LSPs and related tools to stdpath for Neovim
   require('mason').setup {}
 
-  -- Translates between nvim-lspconfig server names and mason.nvim package names (e.g. lua_ls <-> lua-language-server)
+  -- Translates between nvim-lspconfig server names and mason.nvim package names
+  -- (e.g. lua_ls <-> lua-language-server)
   require('mason-lspconfig').setup {
-    automatic_enable = false, -- Change this to true if you want to automatically enable servers that are installed manually (e.g. via :Mason / :MasonInstall)
+    -- Change this to true if you want to automatically enable servers that are installed manually
+    -- (e.g. via :Mason / :MasonInstall)
+    automatic_enable = false,
   }
 
   -- Ensure the servers and tools above are installed
@@ -801,9 +1081,14 @@ do
   --    :Mason
   --
   -- You can press `g?` for help in this menu.
-  local ensure_installed = vim.tbl_keys(servers or {})
+  -- r_language_server uses the system R `languageserver` package, so Mason doesn't install it
+  local ensure_installed = vim.tbl_filter(
+    function(name) return name ~= 'r_language_server' end,
+    vim.tbl_keys(servers or {})
+  )
   vim.list_extend(ensure_installed, {
     -- You can add other tools here that you want Mason to install
+    'markdownlint'
   })
 
   require('mason-tool-installer').setup { ensure_installed = ensure_installed }
@@ -820,9 +1105,12 @@ end
 -- ============================================================
 do
   -- [[ Formatting ]]
+
+  local max_line_length = '100'
+
   vim.pack.add { gh 'stevearc/conform.nvim' }
   require('conform').setup {
-    notify_on_error = false,
+    notify_on_error = true, -- show why formatting failed instead of silently doing nothing
     format_on_save = function(bufnr)
       -- You can specify filetypes to autoformat on save here:
       local enabled_filetypes = {
@@ -836,20 +1124,49 @@ do
       end
     end,
     default_format_opts = {
-      lsp_format = 'fallback', -- Use external formatters if configured below, otherwise use LSP formatting. Set to `false` to disable LSP formatting entirely.
+      -- Use external formatters if configured below, otherwise use LSP formatting.
+      -- Set to `false` to disable LSP formatting entirely.
+      lsp_format = 'fallback',
     },
     -- You can also specify external formatters in here.
     formatters_by_ft = {
-      -- rust = { 'rustfmt' },
-      -- Conform can also run multiple formatters sequentially
-      -- python = { "isort", "black" },
-      --
-      -- You can use 'stop_after_first' to run the first available formatter from the list
-      -- javascript = { "prettierd", "prettier", stop_after_first = true },
+      lua = { 'stylua' },
+      python = { 'black' },
+      r = { 'styler' },
+      sh = { 'shfmt' },
+    },
+
+    formatters = {
+      stylua = {
+        prepend_args = { '--column-width', max_line_length },
+      },
+      black = {
+        prepend_args = { '--line-length', max_line_length },
+      },
+      -- styler runs inside R, so its options go in the R call, not as command-line flags (styler has
+      -- no line-length option). --no-init-file skips the project's .Rprofile: in renv projects it
+      -- would switch to the renv library, which doesn't have styler.
+      styler = {
+        args = {
+          '--no-init-file',
+          '-s',
+          '-e',
+          'styler::style_file(commandArgs(TRUE), style = styler::tidyverse_style)',
+          '--args',
+          '$FILENAME',
+        },
+      },
     },
   }
 
-  vim.keymap.set({ 'n', 'v' }, '<leader>f', function() require('conform').format { async = true } end, { desc = '[F]ormat buffer' })
+  vim.keymap.set({ 'n', 'v' }, '<leader>f', function()
+    local buf = vim.api.nvim_get_current_buf()
+    require('conform').format({ async = true }, function(err)
+      -- The formatter may change the file's indentation (e.g. 4 -> 2 spaces for R), but the indent
+      -- width guessed when the file was opened stays the same; re-guess so new lines match
+      if not err then pcall(function() require('guess-indent').set_from_buffer(buf, true, true) end) end
+    end)
+  end, { desc = '[F]ormat buffer' })
 end
 
 -- ============================================================
@@ -896,7 +1213,10 @@ do
       -- <c-k>: Toggle signature help
       --
       -- See `:help blink-cmp-config-keymap` for defining your own keymap
-      preset = 'default',
+      -- super-tab: <Tab> accepts the highlighted (or first) item while the menu is open, otherwise jumps to
+      -- the next snippet placeholder, otherwise inserts a tab/indent. <C-y> also accepts, as in 'default'
+      preset = 'super-tab',
+      ['<C-y>'] = { 'select_and_accept', 'fallback' },
 
       -- For more advanced Luasnip keymaps (e.g. selecting choice nodes, expansion) see:
       --    https://github.com/L3MON4D3/LuaSnip?tab=readme-ov-file#keymaps
@@ -916,6 +1236,12 @@ do
 
     sources = {
       default = { 'lsp', 'path', 'snippets' },
+      providers = {
+        -- Complete relative paths ("./", "data/") from Neovim's working directory (where it was opened, or
+        -- :cd), not from the current file's folder. REPLs started by iron run there too, so the paths work
+        -- when the line is sent to radian/ipython
+        path = { opts = { get_cwd = function() return vim.fn.getcwd() end } },
+      },
     },
 
     snippets = { preset = 'luasnip' },
@@ -948,7 +1274,8 @@ do
   vim.pack.add { { src = gh 'nvim-treesitter/nvim-treesitter', version = 'main' } }
 
   -- Ensure basic parsers are installed
-  local parsers = { 'bash', 'c', 'diff', 'html', 'lua', 'luadoc', 'markdown', 'markdown_inline', 'query', 'vim', 'vimdoc' }
+  local parsers =
+    { 'bash', 'c', 'diff', 'html', 'lua', 'luadoc', 'markdown', 'markdown_inline', 'query', 'vim', 'vimdoc' }
   require('nvim-treesitter').install(parsers)
 
   ---@param buf integer
@@ -963,10 +1290,7 @@ do
     -- Enable syntax highlighting and other treesitter features
     vim.treesitter.start(buf, language)
 
-    -- Enable treesitter based folds
-    -- For more info on folds see `:help folds`
-    -- vim.wo.foldexpr = 'v:lua.vim.treesitter.foldexpr()'
-    -- vim.wo.foldmethod = 'expr'
+    -- Treesitter based folds are enabled for all buffers below (see [[ Folding ]])
 
     -- Check if treesitter indentation is available for this language, and if so enable it
     -- in case there is no indent query, the indentexpr will fallback to the vim's built in one
@@ -975,6 +1299,10 @@ do
     -- Enable treesitter based indentation
     if has_indent_query then vim.bo.indentexpr = "v:lua.require'nvim-treesitter'.indentexpr()" end
   end
+
+  -- Quarto and R Markdown are Markdown with code chunks: parse them with the markdown parser
+  -- (highlighting, heading/chunk folds, and the chunks' own language inside them)
+  vim.treesitter.language.register('markdown', { 'quarto', 'rmd' })
 
   local available_parsers = require('nvim-treesitter').get_available()
   vim.api.nvim_create_autocmd('FileType', {
@@ -990,12 +1318,93 @@ do
         -- Enable the parser if it is already installed
         treesitter_try_attach(buf, language)
       elseif vim.tbl_contains(available_parsers, language) then
-        -- If a parser is available in `nvim-treesitter`, auto-install it and enable it after the installation is done
+        -- If a parser is available in `nvim-treesitter`, auto-install it and enable it after the
+        -- installation is done
         require('nvim-treesitter').install(language):await(function() treesitter_try_attach(buf, language) end)
       else
         -- Try to enable treesitter features in case the parser exists but is not available from `nvim-treesitter`
         treesitter_try_attach(buf, language)
       end
+    end,
+  })
+
+  -- [[ Folding ]]
+  -- Folds follow each language's structure via treesitter: functions, classes and blocks in
+  -- Python/C++/bash/Lua, headings and code chunks in Markdown/Quarto/R Markdown, `{ }` blocks in R
+  -- (queries/r/folds.scm). R scripts also fold RStudio/Positron-style sections: a comment ending in 4+
+  -- dashes, `=` or `#` ("# Load data ----"), nested by the number of leading #s ("## Subsection ----").
+  -- Keys: za toggle fold, zo / zc open / close, zR / zM open / close all. See `:help fold-commands`
+  vim.o.foldmethod = 'expr'
+  vim.o.foldexpr = 'v:lua.vim.treesitter.foldexpr()'
+  vim.o.foldlevelstart = 99 -- open files with every fold open (unless a saved view says otherwise)
+  vim.o.foldtext = '' -- show a closed fold as its first line, with syntax highlighting
+  vim.opt.fillchars:append { fold = ' ' }
+
+  -- Section level of each line of an R buffer: the level of the last section header above it.
+  -- Header lines are stored negated. Recomputed only when the buffer changes.
+  local r_sections = {}
+  local function r_section_levels(buf)
+    local tick = vim.b[buf].changedtick
+    local cached = r_sections[buf]
+    if cached and cached.tick == tick then return cached.levels end
+    local levels, level = {}, 0
+    for lnum, line in ipairs(vim.api.nvim_buf_get_lines(buf, 0, -1, false)) do
+      local hashes = line:match '^%s*(#+)%s*[^-=#%s].-[-=#][-=#][-=#][-=#]%s*$'
+      if hashes then
+        level = #hashes
+        levels[lnum] = -level
+      else
+        levels[lnum] = level
+      end
+    end
+    r_sections[buf] = { tick = tick, levels = levels }
+    return levels
+  end
+
+  -- R fold level: section level plus the treesitter (`{ }` block) level inside the section
+  function _G.r_foldexpr()
+    local lnum = vim.v.lnum
+    local section = r_section_levels(vim.api.nvim_get_current_buf())[lnum] or 0
+    if section < 0 then return '>' .. -section end
+    local prefix, level = vim.treesitter.foldexpr(lnum):match '^([<>]?)(%d+)$'
+    if not level then return tostring(section) end
+    return prefix .. (section + tonumber(level))
+  end
+
+  vim.api.nvim_create_autocmd('FileType', {
+    desc = 'Fold R sections and blocks',
+    group = vim.api.nvim_create_augroup('r-folds', { clear = true }),
+    pattern = 'r',
+    callback = function(ev)
+      vim.opt_local.foldexpr = 'v:lua.r_foldexpr()'
+      vim.api.nvim_create_autocmd(
+        'BufWipeout',
+        { buffer = ev.buf, callback = function() r_sections[ev.buf] = nil end }
+      )
+    end,
+  })
+
+  -- Remember which folds are open/closed (and the cursor position) per file across sessions,
+  -- stored as views in stdpath('state')/view
+  vim.o.viewoptions = 'folds,cursor'
+  local remember_folds = vim.api.nvim_create_augroup('remember-folds', { clear = true })
+  local function is_file_buffer(buf)
+    return vim.bo[buf].buftype == ''
+      and vim.api.nvim_buf_get_name(buf) ~= ''
+      and vim.fn.filereadable(vim.api.nvim_buf_get_name(buf)) == 1
+  end
+  vim.api.nvim_create_autocmd({ 'BufWinLeave', 'BufWritePost' }, {
+    desc = 'Save folds of the file',
+    group = remember_folds,
+    callback = function(ev)
+      if ev.buf == vim.api.nvim_get_current_buf() and is_file_buffer(ev.buf) then pcall(vim.cmd.mkview) end
+    end,
+  })
+  vim.api.nvim_create_autocmd('BufWinEnter', {
+    desc = 'Restore folds of the file',
+    group = remember_folds,
+    callback = function(ev)
+      if is_file_buffer(ev.buf) then pcall(vim.cmd.loadview) end
     end,
   })
 end
@@ -1015,17 +1424,17 @@ do
   --  Uncomment any of the lines below to enable them (you will need to restart nvim).
   --
   -- require 'kickstart.plugins.debug'
-  -- require 'kickstart.plugins.indent_line'
-  -- require 'kickstart.plugins.lint'
-  -- require 'kickstart.plugins.autopairs'
-  -- require 'kickstart.plugins.neo-tree'
+  require 'kickstart.plugins.indent_line'
+  require 'kickstart.plugins.lint'
+  require 'kickstart.plugins.autopairs'
+  require 'kickstart.plugins.neo-tree'
+
+  -- Load personal plugin modules from lua/custom/plugins/.
+  require 'custom.plugins'
 
   -- NOTE: You can add your own plugins, configuration, etc. in `lua/custom/plugins/*.lua`.
   --
-  -- For independent modules, uncomment the convenience loader:
-  -- require 'custom.plugins'
-  --
-  -- `custom.plugins` automatically loads files from that directory, but their
+  -- `custom.plugins` loads each Lua file in that directory. Their
   -- order is unspecified. If plugins depend on each other, keep them in the same
   -- file and put their `vim.pack.add()` and `setup()` calls in the required order.
   --
