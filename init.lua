@@ -632,6 +632,12 @@ do
   -- Like many other themes, this one has different styles, and you could load
   -- any other, such as 'tokyonight-storm', 'tokyonight-moon', or 'tokyonight-day'.
   vim.cmd.colorscheme 'tokyonight-night'
+  -- Keep parameter/type inlay hints subdued, but make their text readable.
+  local function set_inlay_hint_highlight()
+    vim.api.nvim_set_hl(0, 'LspInlayHint', { fg = '#a9b1d6', bg = '#24283b', italic = true })
+  end
+  set_inlay_hint_highlight()
+  vim.api.nvim_create_autocmd('ColorScheme', { callback = set_inlay_hint_highlight })
   -- Override the Comment group globally
   vim.api.nvim_set_hl(0, 'Comment', { fg = '#ff6b6b', italic = true })
   -- 2. NEW: High-contrast Visual Selection override (Electric Purple/White)
@@ -965,10 +971,10 @@ do
       end
 
       -- The following code creates a keymap to toggle inlay hints in your
-      -- code, if the language server you are using supports them
-      --
-      -- This may be unwanted, since they displace some of your code
+      -- code, if the language server you are using supports them. Enable them
+      -- by default when the server advertises support.
       if client and client:supports_method('textDocument/inlayHint', event.buf) then
+        vim.lsp.inlay_hint.enable(true, { bufnr = event.buf })
         map(
           '<leader>th',
           function() vim.lsp.inlay_hint.enable(not vim.lsp.inlay_hint.is_enabled { bufnr = event.buf }) end,
